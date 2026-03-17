@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Halloween Cards Gallery</title>
+    <style>
+      :root {
+        --bg-a: #111315;
+        --bg-b: #1b1d24;
+        --ink: #f2f2f3;
+        --muted: #b6bac4;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        color: var(--ink);
+        font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+        background:
+          radial-gradient(
+            circle at top left,
+            rgba(125, 67, 201, 0.12),
+            transparent 30%
+          ),
+          radial-gradient(
+            circle at top right,
+            rgba(199, 154, 43, 0.12),
+            transparent 30%
+          ),
+          linear-gradient(140deg, var(--bg-a), var(--bg-b));
+      }
+
+      .wrap {
+        max-width: 1220px;
+        margin: 0 auto;
+        padding: 28px 16px 40px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(1.6rem, 3vw, 2.6rem);
+      }
+
+      .sub {
+        margin-top: 8px;
+        color: var(--muted);
+      }
+
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 18px;
+      }
+
+      .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        color: var(--muted);
+      }
+
+      .swatch {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+      }
+
+      .grid {
+        margin-top: 22px;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 16px;
+      }
+
+      .card {
+        border-radius: 20px;
+        overflow: hidden;
+        background: linear-gradient(
+          180deg,
+          rgba(255, 255, 255, 0.04),
+          rgba(255, 255, 255, 0.02)
+        );
+        border: 3px solid var(--border, #666);
+        box-shadow:
+          0 0 0 1px rgba(255, 255, 255, 0.06),
+          0 0 28px var(--glow, transparent);
+      }
+
+      .thumb {
+        width: 100%;
+        aspect-ratio: 3 / 4;
+        object-fit: cover;
+        display: block;
+        background: #0f1114;
+      }
+
+      .meta {
+        padding: 12px;
+      }
+
+      .tag {
+        display: inline-block;
+        margin-bottom: 8px;
+        padding: 4px 8px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.07);
+        font-size: 0.78rem;
+        color: var(--muted);
+      }
+
+      .name {
+        margin: 0;
+        font-size: 1.05rem;
+      }
+
+      .info {
+        margin-top: 6px;
+        color: var(--muted);
+        line-height: 1.45;
+        min-height: 44px;
+      }
+
+      .file {
+        margin-top: 8px;
+        font-size: 0.82rem;
+        color: var(--muted);
+        word-break: break-all;
+      }
+
+      .status {
+        margin-top: 16px;
+        color: #9ad5a6;
+      }
+
+      .error {
+        color: #ffb08f;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <h1>Halloween Cards Preview</h1>
+      <p class="sub">
+        Basic attack cards use gray/black styling, special attacks use gold, and
+        support cards use purple.
+      </p>
+      <div class="legend">
+        <div class="legend-item">
+          <span class="swatch" style="background: #4c5259"></span> Basic attack
+        </div>
+        <div class="legend-item">
+          <span class="swatch" style="background: #c79a2b"></span> Special
+          attack
+        </div>
+        <div class="legend-item">
+          <span class="swatch" style="background: #7d43c9"></span> Support
+        </div>
+      </div>
+      <div id="status" class="status">Loading catalog...</div>
+      <section id="grid" class="grid"></section>
+    </main>
+
+    <script>
+      async function loadCards() {
+        const status = document.getElementById("status");
+        const grid = document.getElementById("grid");
+
+        try {
+          const res = await fetch("/cards/catalog");
+          const data = await res.json();
+          const cards = Array.isArray(data.cards) ? data.cards : [];
+          let loaded = 0;
+          let failed = 0;
+
+          for (const card of cards) {
+            const article = document.createElement("article");
+            article.className = "card";
+            article.style.setProperty(
+              "--border",
+              card.ui?.borderColor || "#666",
+            );
+            article.style.setProperty(
+              "--glow",
+              card.ui?.glowColor || "transparent",
+            );
+
+            const img = document.createElement("img");
+            img.className = "thumb";
+            img.src = card.imageUrl;
+            img.alt = card.name;
+            img.addEventListener("load", () => {
+              loaded += 1;
+              status.textContent = `Loaded ${loaded}/${cards.length} card images.`;
+            });
+            img.addEventListener("error", () => {
+              failed += 1;
+              status.textContent = `Loaded ${loaded}/${cards.length}. Missing ${failed} images.`;
+              status.classList.add("error");
+              img.style.opacity = "0.25";
+            });
+
+            const meta = document.createElement("div");
+            meta.className = "meta";
+
+            const tag = document.createElement("div");
+            tag.className = "tag";
+            tag.textContent = card.ui?.label || card.type;
+
+            const name = document.createElement("h2");
+            name.className = "name";
+            name.textContent = card.name;
+
+            const info = document.createElement("div");
+            info.className = "info";
+            const phase = card.phase
+              ? `Phase: ${card.phase}`
+              : "Always available during attack";
+            const dmg =
+              typeof card.baseDamage === "number"
+                ? `Damage: ${card.baseDamage}`
+                : "Damage: -";
+            info.textContent = `${card.id} | ${phase} | ${dmg}`;
+
+            const file = document.createElement("div");
+            file.className = "file";
+            file.textContent = card.imageUrl;
+
+            meta.appendChild(tag);
+            meta.appendChild(name);
+            meta.appendChild(info);
+            meta.appendChild(file);
+            article.appendChild(img);
+            article.appendChild(meta);
+            grid.appendChild(article);
+          }
+
+          if (cards.length === 0) {
+            status.textContent = "No cards found in catalog.";
+            status.classList.add("error");
+          }
+        } catch (error) {
+          status.textContent = `Failed to load card catalog: ${error.message}`;
+          status.classList.add("error");
+        }
+      }
+
+      loadCards();
+    </script>
+  </body>
+</html>

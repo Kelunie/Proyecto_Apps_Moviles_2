@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Halloween Monsters Gallery</title>
+    <style>
+      :root {
+        --bg-a: #0f1412;
+        --bg-b: #1f2b22;
+        --ink: #f0f4ef;
+        --muted: #b8c3bb;
+        --accent: #ff8a3d;
+        --card-a: #1d2621;
+        --card-b: #27332d;
+        --border: #3b4b42;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        color: var(--ink);
+        font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+        background:
+          radial-gradient(circle at 15% 15%, #2f3c33 0%, transparent 35%),
+          radial-gradient(circle at 80% 20%, #3b2d1f 0%, transparent 30%),
+          linear-gradient(140deg, var(--bg-a), var(--bg-b));
+      }
+
+      .wrap {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 28px 16px 40px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(1.5rem, 3vw, 2.5rem);
+        letter-spacing: 0.04em;
+      }
+
+      .sub {
+        margin-top: 8px;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .grid {
+        margin-top: 22px;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 14px;
+      }
+
+      .card {
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        overflow: hidden;
+        background: linear-gradient(160deg, var(--card-a), var(--card-b));
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.3);
+      }
+
+      .thumb {
+        width: 100%;
+        aspect-ratio: 3 / 4;
+        display: block;
+        object-fit: cover;
+        background: #101512;
+      }
+
+      .meta {
+        padding: 10px 12px 14px;
+      }
+
+      .name {
+        margin: 0;
+        font-size: 1.05rem;
+      }
+
+      .hp {
+        margin-top: 6px;
+        color: var(--accent);
+        font-weight: 700;
+      }
+
+      .file {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 0.86rem;
+        word-break: break-all;
+      }
+
+      .ok {
+        margin-top: 16px;
+        color: #9fd6a0;
+      }
+
+      .warn {
+        margin-top: 16px;
+        color: #ffc38a;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <h1>Halloween Monsters Preview</h1>
+      <p class="sub">
+        Visual check page to validate monster card images and names before using
+        them in game UI.
+      </p>
+      <div id="status"></div>
+      <section class="grid" id="grid"></section>
+    </main>
+
+    <script>
+      const monsters = [
+        { name: "Wraith", hp: 4, file: "Wraith.png" },
+        { name: "Banshee", hp: 5, file: "Banshee.png" },
+        { name: "Zombie", hp: 6, file: "Zombie.png" },
+        { name: "Ghoul", hp: 7, file: "Ghoul.png" },
+        { name: "Specter", hp: 8, file: "Specter.png" },
+        { name: "Werewolf", hp: 8, file: "Werewolf.png" },
+        { name: "Vampire", hp: 9, file: "Vampire.png" },
+        { name: "Pumpkin Head", hp: 5, file: "Pumpkin_Head.png" },
+        { name: "Reaper", hp: 11, file: "Reaper.png" },
+        { name: "Abomination", hp: 12, file: "Abomination.png" },
+      ];
+
+      const grid = document.getElementById("grid");
+      const status = document.getElementById("status");
+      let loaded = 0;
+      let failed = 0;
+
+      function updateStatus() {
+        if (failed === 0) {
+          status.className = "ok";
+          status.textContent = `Loaded ${loaded}/${monsters.length} images successfully.`;
+          return;
+        }
+
+        status.className = "warn";
+        status.textContent = `Loaded ${loaded}/${monsters.length}. Missing: ${failed}.`;
+      }
+
+      monsters.forEach((monster) => {
+        const card = document.createElement("article");
+        card.className = "card";
+
+        const img = document.createElement("img");
+        img.className = "thumb";
+        img.alt = monster.name;
+        img.src = `/monsters/${monster.file}`;
+        img.addEventListener("load", () => {
+          loaded += 1;
+          updateStatus();
+        });
+        img.addEventListener("error", () => {
+          failed += 1;
+          updateStatus();
+          img.style.opacity = "0.25";
+        });
+
+        const meta = document.createElement("div");
+        meta.className = "meta";
+
+        const name = document.createElement("h2");
+        name.className = "name";
+        name.textContent = monster.name;
+
+        const hp = document.createElement("div");
+        hp.className = "hp";
+        hp.textContent = `Max HP: ${monster.hp}`;
+
+        const file = document.createElement("div");
+        file.className = "file";
+        file.textContent = `/monsters/${monster.file}`;
+
+        meta.appendChild(name);
+        meta.appendChild(hp);
+        meta.appendChild(file);
+        card.appendChild(img);
+        card.appendChild(meta);
+        grid.appendChild(card);
+      });
+    </script>
+  </body>
+</html>

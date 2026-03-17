@@ -1,6 +1,6 @@
 # RISK Halloween - Server
 
-Backend en Node.js + Socket.IO para el juego por turnos estilo RISK/Halloween.
+Backend en Node.js + Socket.IO para el juego por turnos.
 
 ## 1) Que hace este servidor
 

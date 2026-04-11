@@ -78,6 +78,7 @@ const PublicLogEntrySchema = new mongoose.Schema(
   {
     type: { type: String, required: true },
     message: { type: String, required: true },
+    sequence: { type: Number, default: null },
     at: { type: Number, default: () => Date.now() },
   },
   { _id: false },
@@ -87,7 +88,7 @@ const GameSchema = new mongoose.Schema(
   {
     status: {
       type: String,
-      enum: ["lobby", "active", "finished"],
+      enum: ["lobby", "active", "finished", "cancelled"],
       default: "lobby",
     },
 
@@ -102,9 +103,14 @@ const GameSchema = new mongoose.Schema(
         "resolving",
         "round_end",
         "finished",
+        "cancelled",
       ],
       default: "lobby",
     },
+
+    hostUserId: { type: String, required: true },
+
+    inviteCode: { type: String, required: true },
 
     players: { type: [PlayerSchema], default: [] },
 
@@ -141,6 +147,8 @@ const GameSchema = new mongoose.Schema(
     transferReadyUserIds: { type: [String], default: [] },
 
     publicLog: { type: [PublicLogEntrySchema], default: [] },
+
+    eventSequence: { type: Number, default: 0 },
 
     version: { type: Number, default: 0 },
   },

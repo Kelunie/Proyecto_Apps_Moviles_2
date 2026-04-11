@@ -19,35 +19,25 @@ const {
   replaceDeadMonster,
   transferPlansFromDeadToNext,
   allReserveAndBattlefieldCleared,
-  chooseBotTarget,
   moveUserInTurnOrder,
 } = require("./domain/monsters");
 const { weaponToDamageAndTargets } = require("./domain/combat");
 const {
   distributeMonsterRewards,
   createKillAnnouncement,
-  createKillLogMessage,
 } = require("./domain/rewards");
 const {
   MIN_PLAYERS,
   MAX_PLAYERS,
   INITIAL_VICTORY_POINTS,
-  ATTACK_CARD_IDS,
-  PLANNING_SUPPORT_CARD_IDS,
   SCANNER_CARD_ID,
 } = require("./constants");
 const {
+  createAllianceId,
   validateAlliances,
   getAllianceByUserId,
   autoCreateAlliances,
 } = require("./domain/alliances");
-const {
-  isBotUserId,
-  addBotsUntilTarget,
-  markBotsReadyForTransfer,
-  runBotShopping,
-  runBotPlanningUntilHumanOrDone,
-} = require("./domain/bots");
 const {
   isAttackCardId,
   isPlanningSupportCardId,
@@ -60,12 +50,16 @@ const {
   canPurchaseCard,
 } = require("./domain/cards");
 const {
-  shuffle,
   isVersionConflictError,
   allPlayersReadyForShop,
   allPlayersReadyForTransfer,
 } = require("./domain/gameHelpers");
-const { WEAPONS, getWeapon } = require("./domain/weapons");
+const {
+  appendGameEvent,
+  createInviteCode,
+  mapEventForClient,
+} = require("./domain/gameEvents");
+const { WEAPONS } = require("./domain/weapons");
 
 const app = express();
 app.use(cors());
@@ -91,11 +85,93 @@ app.get("/cards/catalog", (req, res) => {
   });
 });
 
-// Debug: estado completo (incluye plannedAttacks, úsalo solo para debug)
+app.get("/games/open", async (req, res) => {
+  const games = await Game.find({ status: "lobby" })
+    .sort({ createdAt: -1 })
+    .lean();
+  const rooms = games.map((game) => {
+    const host =
+      (game.players || []).find(
+        (player) => player.userId === game.hostUserId,
+      ) || null;
+
+    return {
+      gameId: String(game._id),
+      inviteCode: game.inviteCode,
+      status: game.status,
+      phase: game.phase,
+      host: host
+        ? {
+            userId: host.userId,
+            name: host.name,
+          }
+        : null,
+      playerCount: Array.isArray(game.players) ? game.players.length : 0,
+      minPlayers: MIN_PLAYERS,
+      maxPlayers: MAX_PLAYERS,
+      createdAt: game.createdAt,
+      updatedAt: game.updatedAt,
+    };
+  });
+
+  res.json({ ok: true, rooms });
+});
+
+// Debug: estado completo (incluye plannedAttacks)
 app.get("/games/:id", async (req, res) => {
   const game = await Game.findById(req.params.id).lean();
   if (!game) return res.status(404).json({ error: "Game not found" });
   res.json(game);
+});
+
+// Log de eventos de una partida
+app.get("/games/:id/events", async (req, res) => {
+  const game = await Game.findById(req.params.id).lean();
+  if (!game) return res.status(404).json({ error: "Game not found" });
+  const visibility = req.query.visibility === "public" ? "public" : null;
+  const parsedLimit = Number(req.query.limit);
+  const limit =
+    Number.isInteger(parsedLimit) && parsedLimit > 0
+      ? Math.min(parsedLimit, 500)
+      : 500;
+  const query = { gameId: req.params.id };
+  if (visibility) query.visibility = visibility;
+
+  const events = await GameEvent.find(query)
+    .sort({ sequence: 1, createdAt: 1 })
+    .limit(limit)
+    .lean();
+  res.json({
+    ok: true,
+    game: {
+      gameId: req.params.id,
+      status: game.status,
+      phase: game.phase,
+      roundNumber: game.roundNumber,
+      inviteCode: game.inviteCode,
+      hostUserId: game.hostUserId,
+    },
+    events: events.map(mapEventForClient),
+  });
+});
+
+app.get("/games/:id/spectator", async (req, res) => {
+  const game = await Game.findById(req.params.id).lean();
+  if (!game) return res.status(404).json({ error: "Game not found" });
+
+  const events = await GameEvent.find({
+    gameId: req.params.id,
+    visibility: "public",
+  })
+    .sort({ sequence: 1, createdAt: 1 })
+    .limit(300)
+    .lean();
+
+  res.json({
+    ok: true,
+    game: sanitizeGameForClient(game, null),
+    events: events.map(mapEventForClient),
+  });
 });
 
 const server = http.createServer(app);
@@ -115,11 +191,95 @@ async function emitGameState(gameId) {
   }
 }
 
-async function pushPublicLog(gameId, entry) {
-  await Game.updateOne(
-    { _id: gameId },
-    { $push: { publicLog: entry }, $inc: { version: 1 } },
+async function createUniqueInviteCode() {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const inviteCode = createInviteCode();
+    const existing = await Game.exists({ inviteCode, status: "lobby" });
+    if (!existing) return inviteCode;
+  }
+
+  throw new Error("Could not generate invite code");
+}
+
+async function persistGameAndEvents(game, eventDocs) {
+  await game.save();
+  if (Array.isArray(eventDocs) && eventDocs.length > 0) {
+    await GameEvent.create(eventDocs);
+  }
+}
+
+async function resolveGameForJoin({ gameId, inviteCode }) {
+  if (gameId) return Game.findById(gameId);
+  if (inviteCode) {
+    return Game.findOne({
+      inviteCode: String(inviteCode).trim().toUpperCase(),
+    });
+  }
+
+  return null;
+}
+
+async function removePlayerFromLobby({
+  game,
+  userId,
+  reason,
+  socketId = null,
+}) {
+  if (!game || game.status !== "lobby") {
+    return { removed: false, roomClosed: false };
+  }
+
+  const playerIndex = game.players.findIndex(
+    (player) => player.userId === userId,
   );
+  if (playerIndex === -1) {
+    return { removed: false, roomClosed: false };
+  }
+
+  const [removedPlayer] = game.players.splice(playerIndex, 1);
+  const eventDocs = [
+    appendGameEvent(game, {
+      type: "PLAYER_LEFT_LOBBY",
+      byUserId: removedPlayer.userId,
+      summary: `${removedPlayer.name} left the lobby.`,
+      payload: { reason, socketId },
+    }),
+  ];
+
+  if (game.players.length === 0) {
+    game.status = "cancelled";
+    game.phase = "cancelled";
+    eventDocs.push(
+      appendGameEvent(game, {
+        type: "ROOM_CLOSED",
+        summary: "Lobby closed because all players left.",
+        visibility: "system",
+        includeInPublicLog: false,
+        payload: { reason: "empty_lobby" },
+      }),
+    );
+  } else if (game.hostUserId === userId) {
+    const nextHost = game.players[0];
+    game.hostUserId = nextHost.userId;
+    eventDocs.push(
+      appendGameEvent(game, {
+        type: "HOST_CHANGED",
+        byUserId: nextHost.userId,
+        summary: `${nextHost.name} is now the lobby host.`,
+        payload: {
+          previousHostUserId: userId,
+          newHostUserId: nextHost.userId,
+        },
+      }),
+    );
+  }
+
+  await persistGameAndEvents(game, eventDocs);
+
+  return {
+    removed: true,
+    roomClosed: game.status === "cancelled",
+  };
 }
 
 io.on("connection", (socket) => {
@@ -134,9 +294,32 @@ io.on("connection", (socket) => {
         });
       }
 
-      const game = await Game.create({
+      const existingLobby = await Game.findOne({
+        hostUserId,
+        status: "lobby",
+      });
+      if (existingLobby) {
+        const existingGameId = String(existingLobby._id);
+        socket.data.userId = hostUserId;
+        socket.data.gameId = existingGameId;
+        socket.join(existingGameId);
+
+        await emitGameState(existingGameId);
+        return cb?.({
+          ok: true,
+          gameId: existingGameId,
+          inviteCode: existingLobby.inviteCode,
+          reused: true,
+        });
+      }
+
+      const inviteCode = await createUniqueInviteCode();
+
+      const game = new Game({
         status: "lobby",
         phase: "lobby",
+        hostUserId,
+        inviteCode,
         players: [
           {
             userId: hostUserId,
@@ -148,12 +331,14 @@ io.on("connection", (socket) => {
         ],
       });
 
-      await GameEvent.create({
-        gameId: game._id,
+      const eventDoc = appendGameEvent(game, {
         type: "GAME_CREATED",
         byUserId: hostUserId,
-        payload: { hostName },
+        summary: `${hostName} created the lobby.`,
+        payload: { hostName, inviteCode },
       });
+
+      await persistGameAndEvents(game, [eventDoc]);
 
       const gameId = String(game._id);
       socket.data.userId = hostUserId;
@@ -161,26 +346,33 @@ io.on("connection", (socket) => {
       socket.join(gameId);
 
       await emitGameState(gameId);
-      cb?.({ ok: true, gameId });
+      cb?.({ ok: true, gameId, inviteCode });
     } catch (err) {
       cb?.({ ok: false, error: err.message });
     }
   });
 
-  socket.on("game:join", async ({ gameId, userId, name }, cb) => {
+  socket.on("game:join", async ({ gameId, inviteCode, userId, name }, cb) => {
     try {
-      if (!gameId || !userId || !name) {
-        return cb?.({ ok: false, error: "gameId, userId, name are required" });
+      if ((!gameId && !inviteCode) || !userId || !name) {
+        return cb?.({
+          ok: false,
+          error: "gameId or inviteCode, userId, name are required",
+        });
       }
 
-      const game = await Game.findById(gameId);
+      const game = await resolveGameForJoin({ gameId, inviteCode });
       if (!game) return cb?.({ ok: false, error: "Game not found" });
-      if (game.status !== "lobby")
-        return cb?.({ ok: false, error: "Game already started" });
-      if (game.players.length >= 10)
-        return cb?.({ ok: false, error: "Game full (max 10)" });
-
+      const resolvedGameId = String(game._id);
       const exists = game.players.some((p) => p.userId === userId);
+
+      if (!exists && game.status !== "lobby") {
+        return cb?.({ ok: false, error: "Game already started" });
+      }
+      if (!exists && game.players.length >= MAX_PLAYERS) {
+        return cb?.({ ok: false, error: "Game full (max 10)" });
+      }
+
       if (!exists) {
         game.players.push({
           userId,
@@ -190,68 +382,121 @@ io.on("connection", (socket) => {
           isBot: false,
           pairId: null,
         });
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "PLAYER_JOINED",
           byUserId: userId,
+          summary: `${name} joined the lobby.`,
           payload: { name },
         });
 
-        await pushPublicLog(game._id, {
-          type: "JOIN",
-          message: `${name} joined the game.`,
-          at: Date.now(),
+        await persistGameAndEvents(game, [eventDoc]);
+      } else {
+        const eventDoc = appendGameEvent(game, {
+          type: "PLAYER_RECONNECTED",
+          byUserId: userId,
+          summary: `${name} reconnected to the game.`,
+          visibility: "system",
+          includeInPublicLog: false,
+          payload: { status: game.status },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
       }
 
-      socket.join(gameId);
+      socket.join(resolvedGameId);
       socket.data.userId = userId;
-      socket.data.gameId = gameId;
-      await emitGameState(gameId);
-      cb?.({ ok: true });
+      socket.data.gameId = resolvedGameId;
+      await emitGameState(resolvedGameId);
+      cb?.({
+        ok: true,
+        gameId: resolvedGameId,
+        inviteCode: game.inviteCode,
+        status: game.status,
+      });
     } catch (err) {
       cb?.({ ok: false, error: err.message });
     }
   });
 
+  socket.on("game:leave", async ({ gameId, userId }, cb) => {
+    try {
+      if (!gameId || !userId) {
+        return cb?.({ ok: false, error: "gameId and userId are required" });
+      }
+
+      const game = await Game.findById(gameId);
+      if (!game) return cb?.({ ok: false, error: "Game not found" });
+      if (game.status !== "lobby") {
+        return cb?.({
+          ok: false,
+          error:
+            "Players can only leave automatically while the game is in lobby",
+        });
+      }
+
+      const result = await removePlayerFromLobby({
+        game,
+        userId,
+        reason: "manual_leave",
+      });
+      if (!result.removed) {
+        return cb?.({ ok: false, error: "Player not found in lobby" });
+      }
+
+      socket.leave(gameId);
+      if (socket.data?.gameId === gameId) {
+        socket.data.gameId = null;
+      }
+
+      await emitGameState(gameId);
+      return cb?.({ ok: true, roomClosed: result.roomClosed });
+    } catch (err) {
+      return cb?.({ ok: false, error: err.message });
+    }
+  });
+
   socket.on(
     "game:start",
-    async (
-      { gameId, targetPlayers = MIN_PLAYERS, autoAlliances = true },
-      cb,
-    ) => {
+    async ({ gameId, userId, hostUserId, autoAlliances = true }, cb) => {
       try {
         if (!gameId) return cb?.({ ok: false, error: "gameId is required" });
 
         const game = await Game.findById(gameId);
         if (!game) return cb?.({ ok: false, error: "Game not found" });
 
-        const parsedTargetPlayers = Number(targetPlayers);
+        const requestedByUserId = userId || hostUserId || null;
         const shouldAutoAlliances =
           autoAlliances === false || autoAlliances === "false" ? false : true;
-        if (!Number.isInteger(parsedTargetPlayers)) {
-          return cb?.({ ok: false, error: "targetPlayers must be an integer" });
+        if (!requestedByUserId) {
+          return cb?.({ ok: false, error: "userId is required" });
         }
-
-        const minTarget = Math.max(MIN_PLAYERS, game.players.length);
-        if (parsedTargetPlayers < minTarget) {
+        if (game.hostUserId !== requestedByUserId) {
           return cb?.({
             ok: false,
-            error: `targetPlayers must be between ${minTarget} and ${MAX_PLAYERS}`,
+            error: "Only the host can start the game",
           });
         }
-        if (parsedTargetPlayers > MAX_PLAYERS) {
-          return cb?.({
-            ok: false,
-            error: `targetPlayers must be between ${minTarget} and ${MAX_PLAYERS}`,
-          });
-        }
-        if (game.status !== "lobby")
+        if (game.status !== "lobby") {
           return cb?.({ ok: false, error: "Game already started" });
-
-        addBotsUntilTarget(game, parsedTargetPlayers);
+        }
+        if (game.players.length < MIN_PLAYERS) {
+          return cb?.({
+            ok: false,
+            error: `At least ${MIN_PLAYERS} players are required to start`,
+          });
+        }
+        if (game.players.length > MAX_PLAYERS) {
+          return cb?.({
+            ok: false,
+            error: `The game supports up to ${MAX_PLAYERS} players`,
+          });
+        }
+        if (game.players.some((player) => player.isBot)) {
+          return cb?.({
+            ok: false,
+            error: "Bots are not allowed in this version of the game",
+          });
+        }
 
         game.status = "active";
         game.roundNumber = 1;
@@ -289,46 +534,36 @@ io.on("connection", (socket) => {
           game.turn.index = 0;
           game.turn.activeUserId = null;
           game.phase = "card_shop";
-          runBotShopping(game);
-
-          game.publicLog.push({
-            type: "START",
-            message: `Game started with ${game.players.length} players (${game.players.filter((p) => p.isBot).length} bots). Round 1 card shop started.`,
-            at: Date.now(),
-          });
         } else {
           game.phase = "pairing";
-          game.publicLog.push({
-            type: "START",
-            message: `Alliance phase started with ${game.players.length} players (${game.players.filter((p) => p.isBot).length} bots).`,
-            at: Date.now(),
-          });
         }
 
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "GAME_STARTED",
-          byUserId: null,
+          byUserId: requestedByUserId,
+          summary:
+            game.phase === "pairing"
+              ? `The game started and moved to alliance creation.`
+              : `The game started and round 1 card shop is ready.`,
           payload: {
             players: game.players.map((p) => ({
               userId: p.userId,
               name: p.name,
-              isBot: p.isBot,
             })),
             phase: game.phase,
-            targetPlayers: parsedTargetPlayers,
             autoAlliances: shouldAutoAlliances,
+            inviteCode: game.inviteCode,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         await emitGameState(gameId);
         cb?.({
           ok: true,
           phase: game.phase,
           players: game.players.length,
-          bots: game.players.filter((p) => p.isBot).length,
+          inviteCode: game.inviteCode,
           autoAlliances: shouldAutoAlliances,
         });
       } catch (err) {
@@ -384,20 +619,14 @@ io.on("connection", (socket) => {
         player.pairId = pairId;
       }
 
-      game.publicLog.push({
-        type: "ALLIANCE",
-        message: `Alliance ${pairId} created with ${uniqueMembers.join(", ")}.`,
-        at: Date.now(),
-      });
-
-      await game.save();
-
-      await GameEvent.create({
-        gameId: game._id,
+      const eventDoc = appendGameEvent(game, {
         type: "ALLIANCE_CREATED",
         byUserId: userId,
+        summary: `Alliance ${pairId} created with ${uniqueMembers.join(", ")}.`,
         payload: { pairId, members: uniqueMembers },
       });
+
+      await persistGameAndEvents(game, [eventDoc]);
 
       await emitGameState(gameId);
       cb?.({ ok: true, pairId, members: uniqueMembers });
@@ -449,19 +678,10 @@ io.on("connection", (socket) => {
       game.shopReadyUserIds = [];
       game.pendingTransfers = [];
       game.transferReadyUserIds = [];
-      runBotShopping(game);
-      game.publicLog.push({
-        type: "ROUND",
-        message: "Round 1 card shop started.",
-        at: Date.now(),
-      });
-
-      await game.save();
-
-      await GameEvent.create({
-        gameId: game._id,
+      const eventDoc = appendGameEvent(game, {
         type: "ALLIANCES_LOCKED",
         byUserId: userId,
+        summary: "All alliances were locked and round 1 card shop started.",
         payload: {
           alliances: game.pairs,
           roundNumber: game.roundNumber,
@@ -470,6 +690,8 @@ io.on("connection", (socket) => {
           reserve: game.reserve,
         },
       });
+
+      await persistGameAndEvents(game, [eventDoc]);
 
       await emitGameState(gameId);
       cb?.({ ok: true, phase: game.phase, roundNumber: game.roundNumber });
@@ -515,12 +737,10 @@ io.on("connection", (socket) => {
           (id) => id !== userId,
         );
 
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "CARD_PURCHASED",
           byUserId: userId,
+          summary: `${player.name} bought ${purchase.quantity} ${cardId}.`,
           payload: {
             cardId,
             quantity: purchase.quantity,
@@ -529,6 +749,8 @@ io.on("connection", (socket) => {
             roundNumber: game.roundNumber,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         await emitGameState(gameId);
         return cb?.({
@@ -615,12 +837,10 @@ io.on("connection", (socket) => {
           (id) => id !== fromUserId && id !== toUserId,
         );
 
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "VP_TRANSFERRED",
           byUserId: fromUserId,
+          summary: `${fromPlayer.name} transferred ${transferAmount} VP to ${toPlayer.name}.`,
           payload: {
             fromUserId,
             toUserId,
@@ -628,6 +848,8 @@ io.on("connection", (socket) => {
             roundNumber: game.roundNumber,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         await emitGameState(gameId);
         cb?.({ ok: true });
@@ -694,12 +916,10 @@ io.on("connection", (socket) => {
           (id) => id !== fromUserId && id !== toUserId,
         );
 
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "CARD_TRANSFERRED",
           byUserId: fromUserId,
+          summary: `${fromPlayer.name} transferred ${cardId} to ${toPlayer.name}.`,
           payload: {
             fromUserId,
             toUserId,
@@ -707,6 +927,8 @@ io.on("connection", (socket) => {
             roundNumber: game.roundNumber,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         await emitGameState(gameId);
         return cb?.({ ok: true, cardId });
@@ -756,14 +978,19 @@ io.on("connection", (socket) => {
         })
         .filter(Boolean);
 
-      await GameEvent.create({
-        gameId: game._id,
+      const eventDoc = appendGameEvent(game, {
         type: "SCANNER_USED",
         byUserId: userId,
-        payload: { roundNumber: game.roundNumber },
+        summary: `${player.name} used a scanner card.`,
+        visibility: "private",
+        includeInPublicLog: false,
+        payload: {
+          roundNumber: game.roundNumber,
+          monsters: visibleMonsters,
+        },
       });
 
-      await game.save();
+      await persistGameAndEvents(game, [eventDoc]);
       await emitGameState(gameId);
 
       return cb?.({ ok: true, monsters: visibleMonsters });
@@ -791,10 +1018,16 @@ io.on("connection", (socket) => {
             game.shopReadyUserIds.push(userId);
           }
 
-          runBotShopping(game);
-
           if (!allPlayersReadyForShop(game)) {
-            await game.save();
+            const eventDoc = appendGameEvent(game, {
+              type: "PLAYER_READY_FOR_SHOP",
+              byUserId: userId,
+              summary: `${player.name} is ready to finish the card shop.`,
+              visibility: "system",
+              includeInPublicLog: false,
+              payload: { roundNumber: game.roundNumber },
+            });
+            await persistGameAndEvents(game, [eventDoc]);
             await emitGameState(gameId);
             return cb?.({
               ok: true,
@@ -807,22 +1040,14 @@ io.on("connection", (socket) => {
           game.pendingTransfers = [];
           game.transferReadyUserIds = [];
           game.phase = "vp_transfer";
-          markBotsReadyForTransfer(game);
-
-          game.publicLog.push({
-            type: "ROUND",
-            message: `Round ${game.roundNumber} transfer phase started.`,
-            at: Date.now(),
-          });
-
-          await game.save();
-
-          await GameEvent.create({
-            gameId: game._id,
+          const eventDoc = appendGameEvent(game, {
             type: "CARD_SHOP_COMPLETED",
             byUserId: userId,
+            summary: `Round ${game.roundNumber} card shop finished and transfer phase started.`,
             payload: { roundNumber: game.roundNumber, phase: game.phase },
           });
+
+          await persistGameAndEvents(game, [eventDoc]);
 
           await emitGameState(gameId);
           return cb?.({ ok: true, waitingForOthers: false, phase: game.phase });
@@ -842,10 +1067,16 @@ io.on("connection", (socket) => {
           game.transferReadyUserIds.push(userId);
         }
 
-        markBotsReadyForTransfer(game);
-
         if (!allPlayersReadyForTransfer(game)) {
-          await game.save();
+          const eventDoc = appendGameEvent(game, {
+            type: "PLAYER_READY_FOR_TRANSFER",
+            byUserId: userId,
+            summary: `${player.name} is ready to finish transfers.`,
+            visibility: "system",
+            includeInPublicLog: false,
+            payload: { roundNumber: game.roundNumber },
+          });
+          await persistGameAndEvents(game, [eventDoc]);
           await emitGameState(gameId);
           return cb?.({ ok: true, waitingForOthers: true });
         }
@@ -866,26 +1097,18 @@ io.on("connection", (socket) => {
         game.pendingTransfers = [];
         game.phase = "planning";
 
-        await runBotPlanningUntilHumanOrDone(game);
-
-        game.publicLog.push({
-          type: "ROUND",
-          message: `Round ${game.roundNumber} planning started.`,
-          at: Date.now(),
-        });
-
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "ROUND_STARTED",
-          byUserId: null,
+          byUserId: userId,
+          summary: `Round ${game.roundNumber} planning started.`,
           payload: {
             roundNumber: game.roundNumber,
             turnOrder: newOrder,
             startedByReadyUserId: userId,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         await emitGameState(gameId);
         return cb?.({
@@ -1122,14 +1345,12 @@ io.on("connection", (socket) => {
           ? game.turnOrder.findIndex((id) => id === nextPending)
           : game.turnOrder.length;
 
-        await runBotPlanningUntilHumanOrDone(game);
-
-        await game.save();
-
-        await GameEvent.create({
-          gameId: game._id,
+        const eventDoc = appendGameEvent(game, {
           type: "ATTACK_PLANNED",
           byUserId: userId,
+          summary: `${player.name} planned an attack.`,
+          visibility: "private",
+          includeInPublicLog: false,
           payload: {
             weaponId,
             supportCardIds: normalizedSupportCardIds,
@@ -1139,6 +1360,8 @@ io.on("connection", (socket) => {
             targets: t,
           },
         });
+
+        await persistGameAndEvents(game, [eventDoc]);
 
         // No emitimos detalles del plan; solo emitimos estado general
         await emitGameState(gameId);
@@ -1179,13 +1402,13 @@ io.on("connection", (socket) => {
       }
 
       game.phase = "resolving";
-
-      await GameEvent.create({
-        gameId: game._id,
-        type: "ROUND_RESOLVE_STARTED",
-        byUserId: null,
-        payload: { roundNumber: game.roundNumber },
-      });
+      const eventDocs = [
+        appendGameEvent(game, {
+          type: "ROUND_RESOLVE_STARTED",
+          summary: `Resolving round ${game.roundNumber}.`,
+          payload: { roundNumber: game.roundNumber },
+        }),
+      ];
 
       // Resolver en secuencia según turnOrder
       const killedAnnouncements = [];
@@ -1275,9 +1498,20 @@ io.on("connection", (socket) => {
 
               // Create kill announcements
               killedAnnouncements.push(createKillAnnouncement(killer, m));
-
-              // Add to public log
-              game.publicLog.push(createKillLogMessage(killer, m));
+              eventDocs.push(
+                appendGameEvent(game, {
+                  type: "MONSTER_DEFEATED",
+                  byUserId: attackerId,
+                  summary: `${killer.name} defeated ${m.name}.`,
+                  payload: {
+                    monsterId: m.monsterId,
+                    monsterName: m.name,
+                    rewards: m.reward,
+                    vpReward: m.vpReward,
+                    roundNumber: resolvingRoundNumber,
+                  },
+                }),
+              );
             }
 
             // reemplazar en battlefield con el siguiente de reserva
@@ -1321,14 +1555,10 @@ io.on("connection", (socket) => {
       }
 
       // Si se acabaron monstruos -> finished
-      if (allReserveAndBattlefieldCleared(game)) {
+      const gameFinished = allReserveAndBattlefieldCleared(game);
+      if (gameFinished) {
         game.status = "finished";
         game.phase = "finished";
-        game.publicLog.push({
-          type: "END",
-          message: "All monsters have been defeated. Game finished.",
-          at: Date.now(),
-        });
       } else {
         const previousOrder = [...game.turnOrder];
 
@@ -1340,33 +1570,51 @@ io.on("connection", (socket) => {
         game.shopReadyUserIds = [];
         game.pendingTransfers = [];
         game.transferReadyUserIds = [];
-        runBotShopping(game);
-
-        game.publicLog.push({
-          type: "ROUND",
-          message: `Round ${game.roundNumber} card shop started.`,
-          at: Date.now(),
-        });
       }
 
       // Reset plans
       game.plannedAttacks = [];
 
-      await game.save();
+      eventDocs.push(
+        appendGameEvent(game, {
+          type: "ROUND_RESOLVED",
+          summary: gameFinished
+            ? `Round ${resolvingRoundNumber} resolved and the game finished.`
+            : `Round ${resolvingRoundNumber} resolved and round ${game.roundNumber} card shop started.`,
+          payload: {
+            roundNumber: resolvingRoundNumber,
+            kills: killedAnnouncements,
+            status: game.status,
+            phase: game.phase,
+            turnOrder: game.turnOrder,
+            activeUserId: game.turn.activeUserId,
+          },
+        }),
+      );
 
-      await GameEvent.create({
-        gameId: game._id,
-        type: "ROUND_RESOLVED",
-        byUserId: null,
-        payload: {
-          roundNumber: resolvingRoundNumber,
-          kills: killedAnnouncements,
-          status: game.status,
-          phase: game.phase,
-          turnOrder: game.turnOrder,
-          activeUserId: game.turn.activeUserId,
-        },
-      });
+      if (gameFinished) {
+        const finalScores = game.players.map((p) => ({
+          userId: p.userId,
+          name: p.name,
+          victoryPoints: p.victoryPoints,
+          pieces: p.pieces,
+        }));
+        finalScores.sort((a, b) => b.victoryPoints - a.victoryPoints);
+        eventDocs.push(
+          appendGameEvent(game, {
+            type: "GAME_FINISHED",
+            summary: `The game finished. Winner: ${finalScores[0]?.name || "unknown"}.`,
+            payload: {
+              roundNumber: resolvingRoundNumber,
+              finalScores,
+              winnerId: finalScores[0]?.userId ?? null,
+              winnerName: finalScores[0]?.name ?? null,
+            },
+          }),
+        );
+      }
+
+      await persistGameAndEvents(game, eventDocs);
 
       await emitGameState(gameId);
       cb?.({
@@ -1412,7 +1660,40 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("disconnect", () => console.log("🔴 Desconectado:", socket.id));
+  socket.on("disconnect", async () => {
+    console.log("🔴 Desconectado:", socket.id);
+    const { userId, gameId } = socket.data || {};
+    if (userId && gameId) {
+      try {
+        const game = await Game.findById(gameId);
+        if (!game) return;
+
+        if (game.status === "lobby") {
+          await removePlayerFromLobby({
+            game,
+            userId,
+            reason: "socket_disconnect",
+            socketId: socket.id,
+          });
+          await emitGameState(gameId);
+          return;
+        }
+
+        const eventDoc = appendGameEvent(game, {
+          type: "PLAYER_DISCONNECTED",
+          byUserId: userId,
+          summary: `Player ${userId} disconnected.`,
+          visibility: "system",
+          includeInPublicLog: false,
+          payload: { socketId: socket.id },
+        });
+
+        await persistGameAndEvents(game, [eventDoc]);
+      } catch (err) {
+        console.error("Error logging disconnect:", err.message);
+      }
+    }
+  });
 });
 
 async function start() {
